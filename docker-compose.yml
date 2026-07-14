@@ -1,0 +1,126 @@
+version: '3.8'
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: clickstream-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - clickstream-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: clickstream-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REREPLICATION_FACTOR: 1
+    networks:
+      - clickstream-network
+
+  # Init container to auto-create Kafka topics
+  kafka-init-topics:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: clickstream-kafka-init
+    depends_on:
+      - kafka
+    entrypoint: [ "sh", "-c", "echo 'Waiting for Kafka to be ready...' && kubernetes/bin/../bin/kafka-topics.sh --bootstrap-server kafka:29092 --list && echo 'Creating topics...' && kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic ecommerce_clickstream --partitions 2 --replication-factor 1 && kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic ecommerce_dlq --partitions 1 --replication-factor 1 && echo 'Topics created successfully!'" ]
+    networks:
+      - clickstream-network
+
+  spark-master:
+    image: bitnami/spark:3.5.0
+    container_name: clickstream-spark-master
+    environment:
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    volumes:
+      - ./spark:/opt/spark/apps
+      - ./checkpoints:/opt/spark/checkpoints
+    networks:
+      - clickstream-network
+
+  spark-worker:
+    image: bitnami/spark:3.5.0
+    container_name: clickstream-spark-worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./spark:/opt/spark/apps
+      - ./checkpoints:/opt/spark/checkpoints
+    depends_on:
+      - spark-master
+    networks:
+      - clickstream-network
+
+  elasticsearch:
+    image: elasticsearch:8.11.0
+    container_name: clickstream-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.enrollment.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - xpack.security.transport.ssl.enabled=false
+      - bootstrap.memory_lock=true
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    networks:
+      - clickstream-network
+
+  kibana:
+    image: kibana:8.11.0
+    container_name: clickstream-kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - XPACK_SECURITY_ENABLED=false
+    ports:
+      - "5601:5601"
+    depends_on:
+      - elasticsearch
+    networks:
+      - clickstream-network
+
+volumes:
+  es-data:
+    driver: local
+
+networks:
+  clickstream-network:
+    driver: bridge
